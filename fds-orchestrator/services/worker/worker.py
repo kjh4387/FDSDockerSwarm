@@ -76,17 +76,27 @@ class FDSWorker:
             original_dir = os.getcwd()
             os.chdir(working_dir)
             
-            # Prepare FDS command
-            cmd = ["fds", os.path.basename(fds_file)]
+            # Prepare FDS command - works for both Linux and Windows
+            fds_executable = os.getenv('FDS_EXECUTABLE', 'fds')  # 'fds' for Linux, 'fds.exe' for Windows
+            fds_path = os.getenv('FDS_PATH', '')
+            
+            if fds_path:
+                fds_command = os.path.join(fds_path, fds_executable)
+            else:
+                fds_command = fds_executable
+            
+            # Build command
+            cmd = [fds_command, os.path.basename(fds_file)]
             
             logger.info(f"Starting FDS: {' '.join(cmd)}")
             
-            # Run FDS
+            # Run FDS (shell=False for better cross-platform compatibility)
             self.fds_process = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                universal_newlines=True
+                universal_newlines=True,
+                shell=False
             )
             
             # Monitor process
@@ -182,13 +192,8 @@ class FDSWorker:
             job_data['status'] = 'failed'
             job_data['failed_at'] = datetime.utcnow().isoformat()
             
-            # Check if we should retry
-            if job_data.get('retries', 0) < 3:
-                job_data['retries'] = job_data.get('retries', 0) + 1
-                job_data['status'] = 'retry'
-                # Re-queue the job
-                self.redis_client.lpush("fds_job_queue", json.dumps(job_data))
-                logger.info(f"Re-queuing job {job_id} (retry {job_data['retries']})")
+            # For pilot version: no automatic retry, just mark as failed
+            # Failed jobs remain in Calculating folder for manual inspection
         
         # Update final job status
         self.redis_client.hset("fds_jobs", job_id, json.dumps(job_data))

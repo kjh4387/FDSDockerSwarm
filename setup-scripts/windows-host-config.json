@@ -1,0 +1,11 @@
+﻿{
+    "SharePath":  "C:\\FDS_share",
+    "Credentials":  {
+                        "Username":  "FDS_Service",
+                        "Domain":  "JAHYEUN",
+                        "Password":  "zrMjXQI!s3lFtF!u",
+                        "FullUsername":  "JAHYEUN\\FDS_Service"
+                    },
+    "ShareName":  "FDS_Share",
+    "ServerIP":  "169.254.186.14"
+}

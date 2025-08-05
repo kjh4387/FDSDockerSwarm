@@ -24,6 +24,7 @@ services:
           - node.role == manager
     environment:
       - REDIS_HOST=redis
+      - REDIS_PORT=${REDIS_PORT:-6379}
       - SMB_SERVER=${SMB_SERVER}
       - SMB_SHARE=${SMB_SHARE}
       - SMB_USER=${SMB_USER}
@@ -31,6 +32,7 @@ services:
       - INPUT_DIR=/mnt/smb/FDS_Input
       - CALCULATING_DIR=/mnt/smb/FDS_Calculating
       - RESULT_DIR=/mnt/smb/FDS_Result
+      - POLL_INTERVAL=30
     volumes:
       - type: bind
         source: ${SMB_MOUNT_PATH}
@@ -44,14 +46,14 @@ services:
     image: fds-worker:latest
     build: ./services/worker
     deploy:
-      replicas: 4
+      replicas: ${WORKER_REPLICAS:-2}
       placement:
         constraints:
           - node.role == worker
       resources:
         limits:
-          cpus: '2'
-          memory: 4G
+          cpus: '${WORKER_CPU_LIMIT:-2}'
+          memory: ${WORKER_MEMORY_LIMIT:-4G}
     environment:
       - REDIS_HOST=redis
       - SMB_SERVER=${SMB_SERVER}
@@ -60,10 +62,17 @@ services:
       - SMB_PASSWORD=${SMB_PASSWORD}
       - CALCULATING_DIR=/mnt/smb/FDS_Calculating
       - RESULT_DIR=/mnt/smb/FDS_Result
+      - FDS_EXECUTABLE=${FDS_EXECUTABLE}
+      - FDS_PATH=${FDS_PATH}
     volumes:
       - type: bind
         source: ${SMB_MOUNT_PATH}
         target: /mnt/smb
+      # Mount FDS installation directory from Windows host
+      - type: bind
+        source: ${FDS_PATH}
+        target: /fds
+        read_only: true
     networks:
       - fds_network
     depends_on:
