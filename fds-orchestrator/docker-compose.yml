@@ -1,0 +1,103 @@
+version: '3.8'
+
+services:
+  redis:
+    image: redis:7-alpine
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+    volumes:
+      - redis_data:/data
+    networks:
+      - fds_network
+    command: redis-server --appendonly yes
+
+  scheduler:
+    image: fds-scheduler:latest
+    build: ./services/scheduler
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+    environment:
+      - REDIS_HOST=redis
+      - SMB_SERVER=${SMB_SERVER}
+      - SMB_SHARE=${SMB_SHARE}
+      - SMB_USER=${SMB_USER}
+      - SMB_PASSWORD=${SMB_PASSWORD}
+      - INPUT_DIR=/mnt/smb/FDS_Input
+      - CALCULATING_DIR=/mnt/smb/FDS_Calculating
+      - RESULT_DIR=/mnt/smb/FDS_Result
+    volumes:
+      - type: bind
+        source: ${SMB_MOUNT_PATH}
+        target: /mnt/smb
+    networks:
+      - fds_network
+    depends_on:
+      - redis
+
+  worker:
+    image: fds-worker:latest
+    build: ./services/worker
+    deploy:
+      replicas: 4
+      placement:
+        constraints:
+          - node.role == worker
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+    environment:
+      - REDIS_HOST=redis
+      - SMB_SERVER=${SMB_SERVER}
+      - SMB_SHARE=${SMB_SHARE}
+      - SMB_USER=${SMB_USER}
+      - SMB_PASSWORD=${SMB_PASSWORD}
+      - CALCULATING_DIR=/mnt/smb/FDS_Calculating
+      - RESULT_DIR=/mnt/smb/FDS_Result
+    volumes:
+      - type: bind
+        source: ${SMB_MOUNT_PATH}
+        target: /mnt/smb
+    networks:
+      - fds_network
+    depends_on:
+      - redis
+
+  monitor:
+    image: fds-monitor:latest
+    build: ./services/monitor
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+    ports:
+      - "8080:8080"
+    environment:
+      - REDIS_HOST=redis
+      - SMB_SERVER=${SMB_SERVER}
+      - SMB_SHARE=${SMB_SHARE}
+      - SMB_USER=${SMB_USER}
+      - SMB_PASSWORD=${SMB_PASSWORD}
+    volumes:
+      - type: bind
+        source: ${SMB_MOUNT_PATH}
+        target: /mnt/smb
+    networks:
+      - fds_network
+    depends_on:
+      - redis
+
+networks:
+  fds_network:
+    driver: overlay
+    attachable: true
+
+volumes:
+  redis_data:
