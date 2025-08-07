@@ -43,7 +43,10 @@ def get_system_status() -> Dict[str, Any]:
             'queued': 0,
             'running': 0,
             'completed': 0,
-            'failed': 0
+            'failed': 0,
+            'abandoned': 0,
+            'lost': 0,
+            'deleted': 0
         }
     }
     
@@ -87,8 +90,28 @@ def get_recent_jobs(limit: int = 20) -> List[Dict[str, Any]]:
     
     try:
         all_jobs = r.hgetall('fds_jobs')
+        job_progress = r.hgetall('job_progress')  # Get progress data
+        
         for job_id, job_json in all_jobs.items():
             job = json.loads(job_json)
+            
+            # Add progress if available
+            if job_id in job_progress:
+                job['progress'] = job_progress[job_id]
+            elif 'progress' not in job:
+                job['progress'] = ''
+            
+            # Calculate duration for running jobs
+            if job.get('status') == 'running' and job.get('started_at'):
+                from datetime import datetime
+                start_time = datetime.fromisoformat(job['started_at'].replace('Z', '+00:00'))
+                duration = (datetime.utcnow() - start_time.replace(tzinfo=None)).total_seconds()
+                job['duration'] = f"{int(duration // 60)}m {int(duration % 60)}s"
+            
+            # Add retry info for abandoned jobs
+            if job.get('status') in ['abandoned', 'queued'] and job.get('retries', 0) > 0:
+                job['retry_info'] = f"Retry {job['retries']}/2"
+            
             jobs.append(job)
         
         # Sort by creation time (newest first)
@@ -105,7 +128,7 @@ def get_recent_jobs(limit: int = 20) -> List[Dict[str, Any]]:
 @app.route('/')
 def index():
     """Main dashboard page"""
-    return render_template('dashboard.html')
+    return DASHBOARD_HTML
 
 @app.route('/api/status')
 def api_status():
@@ -128,6 +151,76 @@ def api_job_detail(job_id):
         return jsonify(json.loads(job_json))
     else:
         return jsonify({'error': 'Job not found'}), 404
+
+@app.route('/api/cleanup', methods=['POST'])
+def api_cleanup():
+    """API endpoint to trigger manual cleanup"""
+    r = get_redis_client()
+    cleanup_stats = {
+        'stale_workers': 0,
+        'abandoned_jobs': 0,
+        'deleted_projects': 0,
+        'timestamp': datetime.utcnow().isoformat()
+    }
+    
+    try:
+        # Clean up stale workers
+        worker_keys = r.keys('worker_heartbeat:*')
+        for key in worker_keys:
+            hb_data = r.get(key)
+            if hb_data:
+                worker_data = json.loads(hb_data)
+                hb_time = datetime.fromisoformat(worker_data['timestamp'])
+                if (datetime.utcnow() - hb_time).total_seconds() > 90:
+                    r.delete(key)
+                    cleanup_stats['stale_workers'] += 1
+        
+        # Clean up abandoned jobs and deleted projects
+        from pathlib import Path
+        all_jobs = r.hgetall('fds_jobs')
+        for job_id, job_json in all_jobs.items():
+            job = json.loads(job_json)
+            
+            # Check for abandoned jobs
+            if job.get('status') == 'running':
+                worker_id = job.get('worker_id')
+                worker_hb = r.get(f'worker_heartbeat:{worker_id}')
+                if not worker_hb:
+                    job['status'] = 'abandoned'
+                    job['abandoned_at'] = datetime.utcnow().isoformat()
+                    job['error'] = f'Worker {worker_id} is not responding'
+                    r.hset('fds_jobs', job_id, json.dumps(job))
+                    cleanup_stats['abandoned_jobs'] += 1
+            
+            # Check for deleted projects
+            elif job.get('status') in ['running', 'queued']:
+                calculating_path = job.get('calculating_path')
+                if calculating_path and not Path(calculating_path).exists():
+                    job['status'] = 'deleted'
+                    job['deleted_at'] = datetime.utcnow().isoformat()
+                    job['error'] = 'Project directory was deleted by user'
+                    r.hset('fds_jobs', job_id, json.dumps(job))
+                    cleanup_stats['deleted_projects'] += 1
+            
+            # Check completed jobs for deleted results
+            elif job.get('status') == 'completed':
+                result_path = job.get('result_path')
+                if result_path and not Path(result_path).exists():
+                    job['status'] = 'deleted'
+                    job['deleted_at'] = datetime.utcnow().isoformat()
+                    job['error'] = 'Result directory was deleted by user'
+                    r.hset('fds_jobs', job_id, json.dumps(job))
+                    cleanup_stats['deleted_projects'] += 1
+        
+        return jsonify({
+            'success': True,
+            'stats': cleanup_stats
+        })
+    except Exception as e:
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
 
 @app.template_filter('format_datetime')
 def format_datetime(value):
@@ -241,6 +334,21 @@ DASHBOARD_HTML = '''
         .status-running { background-color: #f39c12; color: white; }
         .status-completed { background-color: #27ae60; color: white; }
         .status-failed { background-color: #e74c3c; color: white; }
+        .status-abandoned { background-color: #9b59b6; color: white; }
+        .status-lost { background-color: #95a5a6; color: white; }
+        .status-deleted { background-color: #7f8c8d; color: white; }
+        .cleanup-button {
+            background-color: #e74c3c;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 4px;
+            cursor: pointer;
+            margin-left: 20px;
+        }
+        .cleanup-button:hover {
+            background-color: #c0392b;
+        }
     </style>
     <script>
         function refreshData() {
@@ -255,6 +363,9 @@ DASHBOARD_HTML = '''
                     document.getElementById('jobs-running').textContent = data.jobs.running;
                     document.getElementById('jobs-completed').textContent = data.jobs.completed;
                     document.getElementById('jobs-failed').textContent = data.jobs.failed;
+                    document.getElementById('jobs-abandoned').textContent = data.jobs.abandoned || 0;
+                    document.getElementById('jobs-lost').textContent = data.jobs.lost || 0;
+                    document.getElementById('jobs-deleted').textContent = data.jobs.deleted || 0;
                 });
             
             fetch('/api/jobs?limit=10')
@@ -264,11 +375,15 @@ DASHBOARD_HTML = '''
                     tbody.innerHTML = jobs.map(job => `
                         <tr>
                             <td>${job.project_name}</td>
-                            <td><span class="status-badge status-${job.status}">${job.status.toUpperCase()}</span></td>
+                            <td>
+                                <span class="status-badge status-${job.status}">${job.status.toUpperCase()}</span>
+                                ${job.retry_info ? `<br><small>${job.retry_info}</small>` : ''}
+                            </td>
                             <td>${job.created_at ? new Date(job.created_at).toLocaleString() : '-'}</td>
                             <td>${job.worker_id || '-'}</td>
-                            <td>${job.started_at && job.completed_at ? 
-                                calculateDuration(job.started_at, job.completed_at) : '-'}</td>
+                            <td>${job.duration || (job.started_at && job.completed_at ? 
+                                calculateDuration(job.started_at, job.completed_at) : '-')}</td>
+                            <td style="max-width: 300px; overflow: hidden; text-overflow: ellipsis;" title="${job.progress || job.error || ''}">${job.progress || job.error || '-'}</td>
                         </tr>
                     `).join('');
                 });
@@ -281,6 +396,22 @@ DASHBOARD_HTML = '''
             return `${hours}h ${minutes}m`;
         }
         
+        function runCleanup() {
+            if (confirm('Run cleanup to remove stale workers and abandoned jobs?')) {
+                fetch('/api/cleanup', { method: 'POST' })
+                    .then(response => response.json())
+                    .then(data => {
+                        if (data.success) {
+                            alert(`Cleanup completed:\n${data.stats.stale_workers} stale workers removed\n${data.stats.abandoned_jobs} abandoned jobs marked\n${data.stats.deleted_projects} deleted projects marked`);
+                            refreshData();
+                        } else {
+                            alert('Cleanup failed: ' + data.error);
+                        }
+                    })
+                    .catch(err => alert('Cleanup error: ' + err));
+            }
+        }
+        
         // Refresh every 5 seconds
         setInterval(refreshData, 5000);
         refreshData();
@@ -289,7 +420,9 @@ DASHBOARD_HTML = '''
 <body>
     <div class="container">
         <div class="header">
-            <h1>FDS Orchestrator Dashboard</h1>
+            <h1>FDS Orchestrator Dashboard
+                <button class="cleanup-button" onclick="runCleanup()">Run Cleanup</button>
+            </h1>
             <p>Real-time monitoring of FDS simulation jobs</p>
         </div>
         
@@ -311,6 +444,9 @@ DASHBOARD_HTML = '''
                 <p>Running: <strong id="jobs-running">0</strong></p>
                 <p>Completed: <strong id="jobs-completed">0</strong></p>
                 <p>Failed: <strong id="jobs-failed">0</strong></p>
+                <p>Abandoned: <strong id="jobs-abandoned">0</strong></p>
+                <p>Lost: <strong id="jobs-lost">0</strong></p>
+                <p>Deleted: <strong id="jobs-deleted">0</strong></p>
             </div>
         </div>
         
@@ -323,6 +459,7 @@ DASHBOARD_HTML = '''
                         <th>Created</th>
                         <th>Worker</th>
                         <th>Duration</th>
+                        <th>Progress</th>
                     </tr>
                 </thead>
                 <tbody id="jobs-tbody">
@@ -335,10 +472,7 @@ DASHBOARD_HTML = '''
 </html>
 '''
 
-@app.route('/')
-def index():
-    """Main dashboard page"""
-    return DASHBOARD_HTML
+# Remove duplicate route - already defined at line 105
 
 def main():
     logger.info("Starting FDS Monitor Service")

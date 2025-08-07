@@ -16,6 +16,15 @@ ENV_FILE=""
 CONFIG_FILE=""
 SECRETS_METHOD="env"  # env, docker-secrets, or vault
 
+# Try to detect project directory
+if [ -d "./fds-orchestrator" ]; then
+    DETECTED_PROJECT_DIR="$(pwd)/fds-orchestrator"
+elif [ -d "../fds-orchestrator" ]; then
+    DETECTED_PROJECT_DIR="$(dirname $(pwd))/fds-orchestrator"
+elif [ -f "./docker-compose.yml" ]; then
+    DETECTED_PROJECT_DIR="$(pwd)"
+fi
+
 echo -e "${CYAN}=================================="
 echo "FDS Orchestrator Ubuntu Setup"
 echo -e "==================================${NC}\n"
@@ -72,7 +81,34 @@ setup_smb_mount() {
     
     # If config file doesn't exist, read from env file
     if [[ -z "$smb_server" && -f "$ENV_FILE" ]]; then
-        source "$ENV_FILE"
+        # Read env file safely
+        while IFS='=' read -r line; do
+            # Skip comments and empty lines
+            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+            [[ -z "$line" ]] && continue
+            [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+            
+            # Only process lines with = sign
+            if [[ "$line" == *"="* ]]; then
+                key="${line%%=*}"
+                value="${line#*=}"
+                
+                # Trim whitespace
+                key="${key// /}"
+                value="${value#"${value%%[![:space:]]*}"}"
+                value="${value%"${value##*[![:space:]]}"}"
+                
+                # Remove quotes if present
+                value="${value%\"}"
+                value="${value#\"}"
+                
+                # Export the variable if key is valid
+                if [[ "$key" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+                    export "$key=$value"
+                fi
+            fi
+        done < "$ENV_FILE"
+        
         smb_server=$SMB_SERVER
         smb_share=$SMB_SHARE
         smb_user=$SMB_USER
@@ -85,7 +121,7 @@ setup_smb_mount() {
     # Test mount
     echo -e "${YELLOW}Testing SMB connection...${NC}"
     if sudo mount -t cifs "//${smb_server}/${smb_share}" /mnt/fds_share \
-        -o username="${smb_user}",password="${smb_password}",vers=3.0 2>/dev/null; then
+        -o username="${smb_user}",password="${smb_password}",vers=3.0,sec=ntlmssp 2>/dev/null; then
         echo -e "${GREEN}SMB mount successful${NC}"
         
         # Check subdirectories
@@ -124,19 +160,19 @@ setup_smb_credentials_file() {
     
     echo -e "${YELLOW}Creating SMB credentials file...${NC}"
     
-    # Create credentials file
-    sudo bash -c "cat > /etc/samba/credentials << EOF
-username=${username}
-password=${password}
-domain=WORKGROUP
-EOF"
+    # Create samba directory if it doesn't exist
+    sudo mkdir -p /etc/samba
+    
+    # Create credentials file (properly escape special characters)
+    # Use printf to handle special characters correctly
+    printf "username=%s\npassword=%s\ndomain=WORKGROUP\n" "$username" "$password" | sudo tee /etc/samba/credentials > /dev/null
     
     # Secure the file
     sudo chmod 600 /etc/samba/credentials
     sudo chown root:root /etc/samba/credentials
     
     # Add to fstab for automatic mounting
-    local fstab_entry="//${SMB_SERVER}/${SMB_SHARE} /mnt/fds_share cifs credentials=/etc/samba/credentials,uid=1000,gid=1000,iocharset=utf8,_netdev 0 0"
+    local fstab_entry="//${SMB_SERVER}/${SMB_SHARE} /mnt/fds_share cifs credentials=/etc/samba/credentials,uid=1000,gid=1000,vers=3.0,iocharset=utf8,_netdev 0 0"
     
     if ! grep -q "/mnt/fds_share" /etc/fstab; then
         echo "$fstab_entry" | sudo tee -a /etc/fstab > /dev/null
@@ -171,8 +207,14 @@ setup_docker_secrets() {
     
     echo -e "\n${YELLOW}Setting up Docker secrets...${NC}"
     
-    # Read credentials from env file
-    source "$ENV_FILE"
+    # Read credentials from env file safely
+    while IFS='=' read -r key value; do
+        [[ "$key" =~ ^#.*$ ]] && continue
+        [[ -z "$key" ]] && continue
+        value="${value%\"}"
+        value="${value#\"}"
+        export "$key=$value"
+    done < "$ENV_FILE"
     
     # Create secrets
     echo -n "$SMB_PASSWORD" | docker secret create smb_password - 2>/dev/null || \
@@ -196,32 +238,45 @@ EOF
 setup_project_files() {
     echo -e "\n${YELLOW}Setting up project files...${NC}"
     
-    # Create project directory
-    sudo mkdir -p "$PROJECT_DIR"
-    sudo chown $USER:$USER "$PROJECT_DIR"
+    # Use detected project directory if available
+    if [[ -n "$DETECTED_PROJECT_DIR" ]]; then
+        echo -e "${GREEN}Using detected project directory: $DETECTED_PROJECT_DIR${NC}"
+        PROJECT_DIR="$DETECTED_PROJECT_DIR"
+    fi
     
-    # Check if we're in the project directory
-    if [[ -f "docker-compose.yml" ]]; then
-        echo -e "${YELLOW}Copying project files from current directory...${NC}"
-        cp -r . "$PROJECT_DIR/"
+    # If project files are in parent directory
+    if [[ -d "../fds-orchestrator" ]] && [[ ! -f "$PROJECT_DIR/docker-compose.yml" ]]; then
+        echo -e "${YELLOW}Found project files in parent directory${NC}"
+        if [[ "$PROJECT_DIR" != "$(realpath ../fds-orchestrator)" ]]; then
+            # Create directory and copy files
+            sudo mkdir -p "$PROJECT_DIR"
+            sudo chown $USER:$USER "$PROJECT_DIR"
+            echo -e "${YELLOW}Copying project files to $PROJECT_DIR...${NC}"
+            cp -r ../fds-orchestrator/* "$PROJECT_DIR/"
+        fi
+    elif [[ -f "./docker-compose.yml" ]] && [[ "$PWD" != "$PROJECT_DIR" ]]; then
+        # We're in the project directory but not at default location
+        echo -e "${YELLOW}Using current directory as project directory${NC}"
+        PROJECT_DIR="$PWD"
+    elif [[ -f "$PROJECT_DIR/docker-compose.yml" ]]; then
+        echo -e "${GREEN}Project files already in place${NC}"
     else
-        echo -e "${YELLOW}Project files not found in current directory${NC}"
-        echo -e "Please copy the following to $PROJECT_DIR:"
-        echo "  - docker-compose.yml"
-        echo "  - services/"
-        echo "  - scripts/"
+        echo -e "${RED}Project files not found!${NC}"
+        echo -e "Please ensure fds-orchestrator directory is accessible"
         return 1
     fi
     
-    # Copy env file
-    if [[ -f "$ENV_FILE" ]]; then
+    # Copy env file if it doesn't exist
+    if [[ -f "$ENV_FILE" ]] && [[ ! -f "$PROJECT_DIR/.env" ]]; then
         cp "$ENV_FILE" "$PROJECT_DIR/.env"
-        echo -e "${GREEN}Environment file copied${NC}"
+        # Fix IP address if needed
+        sed -i 's/169.254.186.14/192.168.0.218/g' "$PROJECT_DIR/.env"
+        echo -e "${GREEN}Environment file copied and updated${NC}"
     fi
     
     # Make scripts executable
     if [[ -d "$PROJECT_DIR/scripts" ]]; then
-        chmod +x "$PROJECT_DIR/scripts"/*.sh
+        chmod +x "$PROJECT_DIR/scripts"/*.sh 2>/dev/null || true
     fi
 }
 
@@ -437,7 +492,36 @@ update_config() {
 
 # Deploy only
 deploy_only() {
+    # Auto-detect project directory if not set
+    if [[ -n "$DETECTED_PROJECT_DIR" ]]; then
+        PROJECT_DIR="$DETECTED_PROJECT_DIR"
+        echo -e "${GREEN}Using detected project directory: $PROJECT_DIR${NC}"
+    elif [[ -d "../fds-orchestrator" ]]; then
+        PROJECT_DIR="$(realpath ../fds-orchestrator)"
+        echo -e "${GREEN}Using parent directory project: $PROJECT_DIR${NC}"
+    fi
+    
+    if [[ ! -d "$PROJECT_DIR" ]] || [[ ! -f "$PROJECT_DIR/docker-compose.yml" ]]; then
+        echo -e "${RED}Error: Project directory not found or invalid${NC}"
+        echo -e "Expected location: $PROJECT_DIR"
+        echo -e "Please run from setup-scripts directory or specify correct path"
+        return 1
+    fi
+    
     cd "$PROJECT_DIR"
+    
+    # Ensure .env file exists
+    if [[ ! -f ".env" ]]; then
+        if [[ -f "../setup-scripts/generated.env" ]]; then
+            cp ../setup-scripts/generated.env .env
+            sed -i 's/169.254.186.14/192.168.0.218/g' .env
+            echo -e "${GREEN}Created .env file from generated.env${NC}"
+        else
+            echo -e "${RED}Error: .env file not found${NC}"
+            return 1
+        fi
+    fi
+    
     deploy_stack
 }
 

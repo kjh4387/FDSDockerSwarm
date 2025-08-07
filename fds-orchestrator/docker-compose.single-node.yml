@@ -1,0 +1,114 @@
+version: '3.8'
+
+# Single-node configuration for testing
+# This runs all services on the manager node
+
+services:
+  redis:
+    image: redis:7-alpine
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+    volumes:
+      - redis_data:/data
+    networks:
+      - fds_network
+    command: redis-server --appendonly yes
+
+  scheduler:
+    image: fds-scheduler:latest
+    build: ./services/scheduler
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=${REDIS_PORT:-6379}
+      - SMB_SERVER=${SMB_SERVER}
+      - SMB_SHARE=${SMB_SHARE}
+      - SMB_USER=${SMB_USER}
+      - SMB_PASSWORD=${SMB_PASSWORD}
+      - INPUT_DIR=/mnt/smb/FDS_Input
+      - CALCULATING_DIR=/mnt/smb/FDS_Calculating
+      - RESULT_DIR=/mnt/smb/FDS_Result
+      - POLL_INTERVAL=30
+    volumes:
+      - type: bind
+        source: /mnt/fds_share
+        target: /mnt/smb
+    networks:
+      - fds_network
+    depends_on:
+      - redis
+
+  worker:
+    image: fds-worker:latest
+    build: ./services/worker
+    deploy:
+      replicas: ${WORKER_REPLICAS:-1}  # Single worker for testing
+      placement:
+        constraints:
+          - node.role == manager  # Run on manager for single-node
+      resources:
+        reservations:
+          cpus: '0.25'
+          memory: 256M
+    cpu_shares: 128
+    mem_swappiness: 100
+    privileged: true
+    environment:
+      - NICE_LEVEL=19
+      - REDIS_HOST=redis
+      - SMB_SERVER=${SMB_SERVER}
+      - SMB_SHARE=${SMB_SHARE}
+      - SMB_USER=${SMB_USER}
+      - SMB_PASSWORD=${SMB_PASSWORD}
+      - CALCULATING_DIR=/mnt/smb/FDS_Calculating
+      - RESULT_DIR=/mnt/smb/FDS_Result
+      - FDS_EXECUTABLE=fds
+      - FDS_PATH=/opt/FDS6/bin
+    volumes:
+      - type: bind
+        source: /mnt/fds_share
+        target: /mnt/smb
+    networks:
+      - fds_network
+    depends_on:
+      - redis
+
+  monitor:
+    image: fds-monitor:latest
+    build: ./services/monitor
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+    ports:
+      - "8080:8080"
+    environment:
+      - REDIS_HOST=redis
+      - SMB_SERVER=${SMB_SERVER}
+      - SMB_SHARE=${SMB_SHARE}
+      - SMB_USER=${SMB_USER}
+      - SMB_PASSWORD=${SMB_PASSWORD}
+    volumes:
+      - type: bind
+        source: /mnt/fds_share
+        target: /mnt/smb
+    networks:
+      - fds_network
+    depends_on:
+      - redis
+
+networks:
+  fds_network:
+    driver: overlay
+    attachable: true
+
+volumes:
+  redis_data:

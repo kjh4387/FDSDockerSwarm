@@ -35,7 +35,7 @@ services:
       - POLL_INTERVAL=30
     volumes:
       - type: bind
-        source: ${SMB_MOUNT_PATH}
+        source: /mnt/fds_share
         target: /mnt/smb
     networks:
       - fds_network
@@ -49,12 +49,23 @@ services:
       replicas: ${WORKER_REPLICAS:-2}
       placement:
         constraints:
-          - node.role == worker
+          - node.role == worker  # Deploy on worker nodes
+        preferences:
+          - spread: node.id  # Spread workers across nodes
       resources:
-        limits:
-          cpus: '${WORKER_CPU_LIMIT:-2}'
-          memory: ${WORKER_MEMORY_LIMIT:-4G}
+        reservations:
+          cpus: '0.25'     # 최소 0.25 CPU 코어 보장 (더 낮춤)
+          memory: 256M     # 최소 256MB 메모리 보장 (더 낮춤)
+        # limits 없음 - 유휴 리소스 모두 사용 가능
+      update_config:
+        parallelism: 1
+        delay: 10s
+    cpu_shares: 128  # 더 낮은 우선순위 (128 = 1/8 우선순위)
+    mem_swappiness: 100  # 메모리 압박 시 적극적으로 스왑 사용 (Linux only)
+    privileged: true  # Allow unlimited ulimits (Linux only)
     environment:
+      - NICE_LEVEL=19  # 가장 낮은 프로세스 우선순위 (Linux)
+      - IS_WINDOWS=${IS_WINDOWS:-false}  # Windows worker detection
       - REDIS_HOST=redis
       - SMB_SERVER=${SMB_SERVER}
       - SMB_SHARE=${SMB_SHARE}
@@ -62,17 +73,12 @@ services:
       - SMB_PASSWORD=${SMB_PASSWORD}
       - CALCULATING_DIR=/mnt/smb/FDS_Calculating
       - RESULT_DIR=/mnt/smb/FDS_Result
-      - FDS_EXECUTABLE=${FDS_EXECUTABLE}
-      - FDS_PATH=${FDS_PATH}
+      - FDS_EXECUTABLE=fds
+      - FDS_PATH=/opt/FDS6/bin
     volumes:
       - type: bind
-        source: ${SMB_MOUNT_PATH}
+        source: /mnt/fds_share
         target: /mnt/smb
-      # Mount FDS installation directory from Windows host
-      - type: bind
-        source: ${FDS_PATH}
-        target: /fds
-        read_only: true
     networks:
       - fds_network
     depends_on:
@@ -96,7 +102,7 @@ services:
       - SMB_PASSWORD=${SMB_PASSWORD}
     volumes:
       - type: bind
-        source: ${SMB_MOUNT_PATH}
+        source: /mnt/fds_share
         target: /mnt/smb
     networks:
       - fds_network
